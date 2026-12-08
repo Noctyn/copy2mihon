@@ -21,6 +21,7 @@ from copy2mihon.models import (
 )
 from copy2mihon.parser import (
     extract_chapter_ref,
+    extract_explicit_read_time,
     extract_path_word,
     extract_read_time,
     normalize_path_word,
@@ -92,6 +93,92 @@ def _append_chapter_and_history(
     stats["updated_history"] += 1
 
 
+def _merge_chapter_progress(
+    m_pb: schema_mihon_pb2.BackupManga,
+    pw: str,
+    last_ch_id: Optional[str],
+    last_ch_name: str,
+    explicit_read_time_ms: int,
+    fallback_read_time_ms: int,
+    stats: Dict[str, int],
+) -> None:
+    """Merge a cloud reading-progress hit into an existing BackupManga message."""
+    if not last_ch_id:
+        return
+
+    effective_new_time = explicit_read_time_ms or fallback_read_time_ms or int(time.time() * 1000)
+
+    if len(m_pb.chapters) > 0:
+        matched_indices: List[int] = []
+
+        # 1. Exact match by last segment of chapter URL (avoid substring collisions)
+        target_id_clean = last_ch_id.strip().lower()
+        for idx, ch in enumerate(m_pb.chapters):
+            ch_url_id = ch.url.rstrip("/").rsplit("/", 1)[-1].strip().lower()
+            if ch_url_id == target_id_clean:
+                matched_indices.append(idx)
+
+        # 2. Fallback: match by chapter number from repaired name
+        if not matched_indices and last_ch_name:
+            target_val = parse_chapter_number(last_ch_name)
+            if target_val > 0:
+                for idx, ch in enumerate(m_pb.chapters):
+                    if abs(ch.chapterNumber - target_val) < 0.01:
+                        matched_indices.append(idx)
+
+        # Duplicate rows are the same chapter; prefer a canonical URL
+        # so the history entry is not rewritten to a malformed one.
+        if matched_indices:
+            matched_indices.sort(
+                key=lambda idx: 0 if _is_canonical_chapter_url(m_pb.chapters[idx].url) else 1
+            )
+            target_url = m_pb.chapters[matched_indices[0]].url
+            changed = False
+            any_unread = False
+
+            for idx in matched_indices:
+                target_ch = m_pb.chapters[idx]
+                if not target_ch.read:
+                    target_ch.read = True
+                    if target_ch.lastPageRead == 0:
+                        target_ch.lastPageRead = 1
+                    any_unread = True
+                    changed = True
+
+            if any_unread:
+                stats["chapters_marked_read"] += 1
+
+            existing_hist = next(
+                (h for h in m_pb.history if _same_chapter_url(h.url, target_url)),
+                None,
+            )
+            if existing_hist:
+                # Only update an existing lastRead timestamp when the cloud payload
+                # carries an explicit reading timestamp (never comic.datetime_updated).
+                if explicit_read_time_ms > 0 and explicit_read_time_ms > existing_hist.lastRead:
+                    existing_hist.lastRead = explicit_read_time_ms
+                    changed = True
+            else:
+                hist_pb = m_pb.history.add()
+                hist_pb.url = target_url
+                hist_pb.lastRead = effective_new_time
+                hist_pb.readDuration = 0
+                changed = True
+
+            if changed:
+                stats["updated_history"] += 1
+        else:
+            # Chapter missing from Mihon's list (e.g. not refreshed yet):
+            # keep the progress instead of dropping it silently.
+            _append_chapter_and_history(
+                m_pb, pw, last_ch_id, last_ch_name, effective_new_time, stats
+            )
+    else:
+        _append_chapter_and_history(
+            m_pb, pw, last_ch_id, last_ch_name, effective_new_time, stats
+        )
+
+
 def merge_copymanga_into_backup_pb(
     backup_pb: schema_mihon_pb2.Backup,
     collected_items: List[Dict[str, Any]],
@@ -114,6 +201,7 @@ def merge_copymanga_into_backup_pb(
     if category_names:
         existing_cat_by_name = {c.name.strip().lower(): c for c in backup_pb.backupCategories}
         current_max_order = max((c.order for c in backup_pb.backupCategories), default=-1)
+        current_max_id = max((c.id for c in backup_pb.backupCategories), default=0)
 
         for name in category_names:
             key = name.strip().lower()
@@ -121,10 +209,11 @@ def merge_copymanga_into_backup_pb(
                 target_category_orders.append(existing_cat_by_name[key].order)
             else:
                 current_max_order += 1
+                current_max_id += 1
                 new_cat = backup_pb.backupCategories.add()
                 new_cat.name = name.strip()
                 new_cat.order = current_max_order
-                new_cat.id = len(backup_pb.backupCategories)
+                new_cat.id = current_max_id
                 new_cat.flags = 0
                 existing_cat_by_name[key] = new_cat
                 target_category_orders.append(new_cat.order)
@@ -151,7 +240,10 @@ def merge_copymanga_into_backup_pb(
 
     # 3. Merge bookshelf items
     for item in collected_items:
-        pw = extract_path_word(item, fallback=True)
+        comic_data = item.get("comic", item) if isinstance(item, dict) else {}
+        if not isinstance(comic_data, dict):
+            comic_data = {}
+        pw = extract_path_word(item, comic_data, fallback=True)
 
         if pw in manga_by_path_word:
             m = manga_by_path_word[pw]
@@ -159,6 +251,15 @@ def merge_copymanga_into_backup_pb(
                 m.favorite = True
                 stats["updated_favorites"] += 1
             # Preserve user's existing category assignment for manga already in Mihon
+            last_ch_id, last_ch_name = extract_chapter_ref(item, comic_data)
+            if last_ch_id:
+                explicit_raw = extract_explicit_read_time(item)
+                fallback_raw = extract_read_time(item, comic_data)
+                explicit_ms = parse_datetime_to_ms(explicit_raw) if explicit_raw else 0
+                fallback_ms = parse_datetime_to_ms(fallback_raw) if fallback_raw else 0
+                _merge_chapter_progress(
+                    m, pw, last_ch_id, last_ch_name, explicit_ms, fallback_ms, stats
+                )
         else:
             new_m = comic_dict_to_mihon_manga(
                 item=item,
@@ -170,6 +271,9 @@ def merge_copymanga_into_backup_pb(
             _copy_manga_with_children(m_pb, new_m)
             manga_by_path_word[pw] = m_pb
             stats["new_manga_added"] += 1
+            if new_m.chapters:
+                stats["chapters_marked_read"] += 1
+                stats["updated_history"] += 1
 
     # 4. Merge reading history
     if browse_history_items:
@@ -178,98 +282,36 @@ def merge_copymanga_into_backup_pb(
             pw = extract_path_word(b_item, comic_data, fallback=True)
 
             last_ch_id, last_ch_name = extract_chapter_ref(b_item, comic_data)
-            # Keep 0 for missing timestamps so existing lastRead values are preserved
-            read_time_raw = extract_read_time(b_item, comic_data)
-            read_time_ms = parse_datetime_to_ms(read_time_raw) if read_time_raw else 0
+            # Keep 0 for missing explicit timestamps so existing lastRead values are preserved
+            explicit_raw = extract_explicit_read_time(b_item)
+            fallback_raw = extract_read_time(b_item, comic_data)
+            explicit_ms = parse_datetime_to_ms(explicit_raw) if explicit_raw else 0
+            fallback_ms = parse_datetime_to_ms(fallback_raw) if fallback_raw else 0
 
             if pw in manga_by_path_word:
-                m = manga_by_path_word[pw]
-
-                if len(m.chapters) > 0:
-                    matched_indices: List[int] = []
-
-                    # 1. Exact match by last segment of chapter URL (avoid substring collisions)
-                    if last_ch_id:
-                        target_id_clean = last_ch_id.strip().lower()
-                        for idx, ch in enumerate(m.chapters):
-                            ch_url_id = ch.url.rstrip("/").rsplit("/", 1)[-1].strip().lower()
-                            if ch_url_id == target_id_clean:
-                                matched_indices.append(idx)
-
-                    # 2. Fallback: match by chapter number from repaired name
-                    if not matched_indices and last_ch_name:
-                        target_val = parse_chapter_number(last_ch_name)
-                        if target_val > 0:
-                            for idx, ch in enumerate(m.chapters):
-                                if abs(ch.chapterNumber - target_val) < 0.01:
-                                    matched_indices.append(idx)
-
-                    # Duplicate rows are the same chapter; prefer a canonical URL
-                    # so the history entry is not rewritten to a malformed one.
-                    if matched_indices:
-                        matched_indices.sort(
-                            key=lambda idx: 0 if _is_canonical_chapter_url(m.chapters[idx].url) else 1
-                        )
-
-                    if matched_indices:
-                        target_url = m.chapters[matched_indices[0]].url
-                        changed = False
-                        any_unread = False
-
-                        for idx in matched_indices:
-                            target_ch = m.chapters[idx]
-                            if not target_ch.read:
-                                target_ch.read = True
-                                if target_ch.lastPageRead == 0:
-                                    target_ch.lastPageRead = 1
-                                any_unread = True
-                                changed = True
-
-                        if any_unread:
-                            stats["chapters_marked_read"] += 1
-
-                        existing_hist = next(
-                            (h for h in m.history if _same_chapter_url(h.url, target_url)),
-                            None,
-                        )
-                        if existing_hist:
-                            if read_time_ms > 0 and read_time_ms > existing_hist.lastRead:
-                                existing_hist.lastRead = read_time_ms
-                                changed = True
-                        else:
-                            hist_pb = m.history.add()
-                            hist_pb.url = target_url
-                            hist_pb.lastRead = read_time_ms or int(time.time() * 1000)
-                            hist_pb.readDuration = 0
-                            changed = True
-
-                        if changed:
-                            stats["updated_history"] += 1
-                    elif last_ch_id:
-                        # Chapter missing from Mihon's list (e.g. not refreshed yet):
-                        # keep the progress instead of dropping it silently.
-                        _append_chapter_and_history(
-                            m, pw, last_ch_id, last_ch_name, read_time_ms, stats
-                        )
-                elif last_ch_id:
-                    _append_chapter_and_history(
-                        m, pw, last_ch_id, last_ch_name, read_time_ms, stats
-                    )
-            else:
-                if last_ch_id:
-                    new_m = comic_dict_to_mihon_manga(
-                        item=b_item,
-                        source_id=source_id,
-                        category_ids=[],
-                        is_favorite=False,
-                    )
-                    m_pb = backup_pb.backupManga.add()
-                    _copy_manga_with_children(m_pb, new_m)
-                    manga_by_path_word[pw] = m_pb
-                    stats["new_manga_added"] += 1
-                    if new_m.chapters:
-                        stats["chapters_marked_read"] += 1
-                    stats["updated_history"] += 1
+                _merge_chapter_progress(
+                    manga_by_path_word[pw],
+                    pw,
+                    last_ch_id,
+                    last_ch_name,
+                    explicit_ms,
+                    fallback_ms,
+                    stats,
+                )
+            elif last_ch_id:
+                new_m = comic_dict_to_mihon_manga(
+                    item=b_item,
+                    source_id=source_id,
+                    category_ids=[],
+                    is_favorite=False,
+                )
+                m_pb = backup_pb.backupManga.add()
+                _copy_manga_with_children(m_pb, new_m)
+                manga_by_path_word[pw] = m_pb
+                stats["new_manga_added"] += 1
+                if new_m.chapters:
+                    stats["chapters_marked_read"] += 1
+                stats["updated_history"] += 1
 
     # 5. Ensure the CopyManga source entry exists so Mihon can resolve its name
     if not any(src.sourceId == source_id for src in backup_pb.backupSources):

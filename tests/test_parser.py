@@ -5,6 +5,7 @@ from pathlib import Path
 from copy2mihon.parser import (
     clean_path,
     extract_chapter_ref,
+    extract_explicit_read_time,
     extract_path_word,
     extract_read_time,
     extract_token,
@@ -20,6 +21,8 @@ def test_extract_token():
     assert extract_token('"my_token"') == "my_token"
     assert extract_token("'my_token'") == "my_token"
     assert extract_token("raw_token") == "raw_token"
+    assert extract_token("webp=1; token=cookie_tok_123; csrftoken=xyz") == "cookie_tok_123"
+    assert extract_token("authorization=Token%20abc999") == "abc999"
 
 
 def test_clean_path():
@@ -103,6 +106,23 @@ def test_extract_chapter_ref_variants():
 
     assert extract_chapter_ref({"comic": {"path_word": "x"}}) == (None, "")
 
+    # Shelf payload with last_browse / comic.browse (must not confuse with comic.last_chapter_id)
+    assert extract_chapter_ref(
+        {
+            "last_browse": {"last_browse_id": "br-1", "last_browse_name": "第2话"},
+            "comic": {"path_word": "x", "last_chapter_id": "latest-99", "last_chapter_name": "第99话"},
+        }
+    ) == ("br-1", "第2话")
+    assert extract_chapter_ref(
+        {
+            "comic": {
+                "path_word": "x",
+                "last_chapter_id": "latest-99",
+                "browse": {"chapter_uuid": "cb-2", "chapter_name": "第5话"},
+            }
+        }
+    ) == ("cb-2", "第5话")
+
 
 def test_extract_read_time_variants():
     assert extract_read_time({"datetime_modifier": "2026-08-01 10:00:00"}) == "2026-08-01 10:00:00"
@@ -112,6 +132,8 @@ def test_extract_read_time_variants():
         {"comic": {"datetime_updated": "2026-08-04 10:00:00"}}
     ) == "2026-08-04 10:00:00"
     assert extract_read_time({"comic": {"path_word": "x"}}) is None
+    assert extract_explicit_read_time({"comic": {"datetime_updated": "2026-08-04 10:00:00"}}) is None
+    assert extract_explicit_read_time({"datetime_modifier": "2026-08-01 10:00:00"}) == "2026-08-01 10:00:00"
 
 
 def test_repair_mojibake():

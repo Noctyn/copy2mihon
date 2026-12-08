@@ -311,10 +311,10 @@ def comic_dict_to_mihon_manga(
         or ""
     )
 
-    status = normalize_status(
-        comic_data.get("status")
-        or item.get("status")
-    )
+    raw_status = comic_data.get("status")
+    if raw_status is None:
+        raw_status = item.get("status")
+    status = normalize_status(raw_status)
 
     genre = extract_genres(comic_data)
 

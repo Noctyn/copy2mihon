@@ -6,8 +6,9 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any, Dict, Optional, Tuple, Union
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +49,16 @@ MOJIBAKE_MARKERS_SET = frozenset(
 
 
 def extract_token(token_or_auth: str) -> str:
-    """Normalize token string from 'Token <token>', 'Bearer <token>', quotes, or raw string."""
+    """Normalize token string from Cookie, 'Token <token>', 'Bearer <token>', quotes, or raw string."""
     raw = token_or_auth.strip().strip("\"'")
+    if "=" in raw and (";" in raw or raw.lower().startswith(("token=", "authorization="))):
+        match = re.search(
+            r"(?:^|;\s*)(?:token|authorization)\s*=\s*([^;]+)",
+            raw,
+            re.IGNORECASE,
+        )
+        if match:
+            raw = unquote(match.group(1)).strip().strip("\"'")
     if raw.lower().startswith("token "):
         raw = raw[6:].strip().strip("\"'")
     elif raw.lower().startswith("bearer "):
@@ -130,11 +139,18 @@ def extract_chapter_ref(
 
     chapter = item.get("chapter") if isinstance(item.get("chapter"), dict) else {}
     last_chapter = c_data.get("last_chapter") if isinstance(c_data.get("last_chapter"), dict) else {}
+    last_browse = item.get("last_browse") if isinstance(item.get("last_browse"), dict) else {}
+    comic_browse = c_data.get("browse") if isinstance(c_data.get("browse"), dict) else {}
 
     raw_id = (
         item.get("last_chapter_id")
         or item.get("chapter_id")
         or item.get("chapter_uuid")
+        or last_browse.get("last_browse_id")
+        or last_browse.get("chapter_uuid")
+        or last_browse.get("chapter_id")
+        or comic_browse.get("chapter_uuid")
+        or comic_browse.get("chapter_id")
         or chapter.get("uuid")
         or chapter.get("id")
         or last_chapter.get("uuid")
@@ -143,6 +159,9 @@ def extract_chapter_ref(
     raw_name = (
         item.get("last_chapter_name")
         or item.get("chapter_name")
+        or last_browse.get("last_browse_name")
+        or last_browse.get("chapter_name")
+        or comic_browse.get("chapter_name")
         or chapter.get("name")
         or last_chapter.get("name")
         or ""
@@ -151,6 +170,18 @@ def extract_chapter_ref(
     chapter_id = str(raw_id).strip() if raw_id else None
     chapter_name = repair_mojibake(str(raw_name)).strip() if raw_name else ""
     return chapter_id, chapter_name
+
+
+def extract_explicit_read_time(item: Dict[str, Any]) -> Any:
+    """Extract only explicit user reading timestamps (never comic.datetime_updated)."""
+    if not isinstance(item, dict):
+        return None
+    return (
+        item.get("datetime_modifier")
+        or item.get("last_read_time")
+        or item.get("browse_time")
+        or item.get("datetime_updated")
+    )
 
 
 def extract_read_time(
@@ -162,13 +193,7 @@ def extract_read_time(
     if not isinstance(c_data, dict):
         c_data = {}
 
-    return (
-        item.get("datetime_modifier")
-        or item.get("last_read_time")
-        or item.get("browse_time")
-        or item.get("datetime_updated")
-        or c_data.get("datetime_updated")
-    )
+    return extract_explicit_read_time(item) or c_data.get("datetime_updated")
 
 
 def repair_mojibake(text: Optional[str]) -> str:

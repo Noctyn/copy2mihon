@@ -141,3 +141,42 @@ def test_komikku_sync_fields_survive_tachibk_roundtrip(tmp_path):
     assert lm.version == 7
     assert lm.chapters[0].lastModifiedAt == 222
     assert lm.chapters[0].version == 3
+
+
+def test_komikku_extended_passthrough_fields_survive_roundtrip(tmp_path):
+    import gzip
+    from copy2mihon.proto import schema_mihon_pb2
+
+    backup = schema_mihon_pb2.Backup()
+    backup.backupSavedSearches.append(b"saved-search-1")
+    backup.backupFeeds.append(b"feed-1")
+    m = backup.backupManga.add()
+    m.source = 1
+    m.url = "/comic/komikku_ext"
+    m.mergedMangaReferences.append(b"merged-ref")
+    m.flatMetadata = b"flat-meta"
+    m.customStatus = 2
+    m.customThumbnailUrl = "https://example.com/custom.jpg"
+    m.customTitle = "Custom Title"
+    m.customArtist = "Custom Artist"
+    m.customAuthor = "Custom Author"
+    m.customDescription = "Custom Desc"
+    m.customGenre.append("Action")
+
+    path = tmp_path / "komikku_ext.tachibk"
+    with gzip.open(path, "wb") as f:
+        f.write(backup.SerializeToString())
+
+    loaded = read_tachibk(path)
+    assert list(loaded.backupSavedSearches) == [b"saved-search-1"]
+    assert list(loaded.backupFeeds) == [b"feed-1"]
+    lm = loaded.backupManga[0]
+    assert list(lm.mergedMangaReferences) == [b"merged-ref"]
+    assert bytes(lm.flatMetadata) == b"flat-meta"
+    assert lm.customStatus == 2
+    assert lm.customThumbnailUrl == "https://example.com/custom.jpg"
+    assert lm.customTitle == "Custom Title"
+    assert lm.customArtist == "Custom Artist"
+    assert lm.customAuthor == "Custom Author"
+    assert lm.customDescription == "Custom Desc"
+    assert list(lm.customGenre) == ["Action"]

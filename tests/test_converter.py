@@ -184,3 +184,21 @@ def test_convert_copymanga_all_to_backup_without_category():
     )
     assert len(backup.backup_categories) == 0
     assert backup.backup_manga[0].categories == []
+
+
+def test_comic_status_zero_not_overridden_and_last_browse_extracted():
+    raw_item = {
+        "status": 1,  # outer item status must not override comic.status == 0
+        "last_browse": {"last_browse_id": "br-uuid-7", "last_browse_name": "第7话"},
+        "comic": {
+            "name": "Ongoing With Browse",
+            "path_word": "ongoing_browse",
+            "status": 0,
+            "datetime_updated": "2026-11-21",
+        },
+    }
+    manga = comic_dict_to_mihon_manga(raw_item)
+    assert manga.status == 1
+    assert len(manga.chapters) == 1
+    assert manga.chapters[0].url == "/comic/ongoing_browse/chapter/br-uuid-7"
+    assert len(manga.history) == 1

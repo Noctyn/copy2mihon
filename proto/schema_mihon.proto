@@ -19,6 +19,9 @@ message Backup {
   repeated BackupPreference backupPreferences = 104;
   repeated BackupSourcePreferences backupSourcePreferences = 105;
   repeated BackupExtensionStore backupExtensionStores = 106;
+  // Komikku passthrough fields.
+  repeated bytes backupSavedSearches = 600;
+  repeated bytes backupFeeds = 610;
 }
 
 message BackupManga {
@@ -50,6 +53,16 @@ message BackupManga {
   optional bool initialized = 111 [default = false];
   optional bytes memo = 112;
   optional int64 nextUpdate = 113 [default = 0];
+  // Komikku passthrough fields.
+  repeated bytes mergedMangaReferences = 600;
+  optional bytes flatMetadata = 601;
+  optional int32 customStatus = 602;
+  optional string customThumbnailUrl = 603;
+  optional string customTitle = 800;
+  optional string customArtist = 801;
+  optional string customAuthor = 802;
+  optional string customDescription = 804;
+  repeated string customGenre = 805;
 }
 
 message BackupChapter {

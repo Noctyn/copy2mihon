@@ -24,7 +24,6 @@ KNOWN_DOMAINS: List[Tuple[str, str]] = [
     ("https://www.copy4000.com", "官方镜像 1"),
     ("https://2026copy.com", "官方镜像 2"),
     ("https://api.mangacopy.com", "官方 API 节点"),
-    ("https://www.copymanga.site", "备用镜像站"),
 ]
 
 

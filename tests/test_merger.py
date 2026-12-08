@@ -485,3 +485,88 @@ def test_new_manga_gets_memo_and_mihon_defaults():
     assert m.chapterFlags == 0
     assert m.viewer_flags == 0
     assert list(m.categories) == [0]
+
+
+def test_merge_does_not_clobber_last_read_with_comic_datetime_updated():
+    """CopyManga /browses omits read time; comic.datetime_updated must NOT overwrite existing lastRead."""
+    backup_pb = schema_mihon_pb2.Backup()
+
+    m = backup_pb.backupManga.add()
+    m.source = DEFAULT_COPYMANGA_SOURCE_ID
+    m.url = "/comic/no_ts"
+    m.title = "No Timestamp"
+    ch = m.chapters.add()
+    ch.url = "/comic/no_ts/chapter/u-1"
+    ch.name = "第1话"
+    ch.read = True
+    h = m.history.add()
+    h.url = "/comic/no_ts/chapter/u-1"
+    h.lastRead = 1700000000000
+
+    browse_history = [
+        {
+            "last_chapter_id": "u-1",
+            "last_chapter_name": "第1话",
+            "comic": {
+                "path_word": "no_ts",
+                "datetime_updated": "2026-12-08",
+            },
+        }
+    ]
+
+    modified_pb, stats = merge_copymanga_into_backup_pb(
+        backup_pb=backup_pb,
+        collected_items=[],
+        browse_history_items=browse_history,
+        source_id=DEFAULT_COPYMANGA_SOURCE_ID,
+    )
+
+    assert modified_pb.backupManga[0].history[0].lastRead == 1700000000000
+    assert stats["updated_history"] == 0
+
+
+def test_merge_shelf_last_browse_and_category_id_gap():
+    backup_pb = schema_mihon_pb2.Backup()
+    c1 = backup_pb.backupCategories.add()
+    c1.name = "爱情"
+    c1.order = 1
+    c1.id = 1
+    c2 = backup_pb.backupCategories.add()
+    c2.name = "科幻"
+    c2.order = 12
+    c2.id = 13
+
+    existing = backup_pb.backupManga.add()
+    existing.source = DEFAULT_COPYMANGA_SOURCE_ID
+    existing.url = "/comic/shelf_prog"
+    existing.title = "Shelf Progress"
+    ch = existing.chapters.add()
+    ch.url = "/comic/shelf_prog/chapter/ch-3"
+    ch.name = "第3话"
+    ch.read = False
+
+    collected = [
+        {
+            "last_browse": {"last_browse_id": "ch-3", "last_browse_name": "第3话"},
+            "comic": {"path_word": "shelf_prog", "name": "Shelf Progress", "datetime_updated": "2026-11-21"},
+        },
+        {
+            "last_browse": {"last_browse_id": "ch-1", "last_browse_name": "第1话"},
+            "comic": {"path_word": "new_shelf_prog", "name": "New Shelf", "datetime_updated": "2026-11-21"},
+        },
+    ]
+
+    modified_pb, stats = merge_copymanga_into_backup_pb(
+        backup_pb=backup_pb,
+        collected_items=collected,
+        browse_history_items=[],
+        category_name="拷贝漫画",
+    )
+
+    assert modified_pb.backupCategories[-1].id == 14
+    assert modified_pb.backupCategories[-1].order == 13
+    assert modified_pb.backupManga[0].chapters[0].read is True
+    assert len(modified_pb.backupManga[0].history) == 1
+    assert len(modified_pb.backupManga[1].chapters) == 1
+    assert modified_pb.backupManga[1].chapters[0].url == "/comic/new_shelf_prog/chapter/ch-1"
+    assert stats["chapters_marked_read"] == 2
